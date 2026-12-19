@@ -19,7 +19,8 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import chokidar from 'chokidar';
 import { ExitCodeError, run, targetPaths } from '@backstage/cli-common';
-import { Lockfile, PackageGraph } from '../../monorepo';
+import { PackageGraph } from '../../monorepo';
+import { YarnLockfile } from '../../pacman';
 import type { BackstagePackage } from '../../monorepo';
 import { SuccessCache } from '../../cache';
 import { createPackageHasher } from './packageHash';
@@ -73,7 +74,7 @@ async function ignoredFiles(files: string[]): Promise<Set<string>> {
   await gitIgnoreSlots.acquire();
   try {
     const result = spawnSync('git', ['check-ignore', '-z', '--stdin'], {
-      cwd: targetPaths.resolveRoot(),
+      cwd: targetPaths.workspaceRootDir,
       input: `${files.join('\0')}\0`,
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
@@ -201,7 +202,10 @@ function createWatchSession(options: {
     }
   }
 
-  const watcher = chokidar.watch([targetPaths.resolveRoot(), ...sharedFiles], {
+  // The packages are inside the installation, and the shared files include
+  // the lockfile in the workspace root
+  const watchPaths = [targetPaths.installationRootDir, ...sharedFiles];
+  const watcher = chokidar.watch(watchPaths, {
     ignored: (file: string) =>
       IGNORED_WATCH_PATHS.test(file) ||
       (cacheDir !== undefined &&
@@ -342,7 +346,9 @@ async function runPackages(
     ? createPackageHasher({
         graph: cacheSettings.graph,
         // Loaded for each run, so that a watch run sees lockfile changes
-        lockfile: await Lockfile.load(targetPaths.resolveRoot('yarn.lock')),
+        lockfile: await YarnLockfile.load(
+          targetPaths.resolveWorkspaceRoot('yarn.lock'),
+        ),
         sharedFiles: cacheSettings.sharedFiles,
         excludeDirs: cacheSettings.cacheDir ? [cacheSettings.cacheDir] : [],
         target: {
@@ -568,7 +574,8 @@ async function runRepoCommandInternal(
     });
   }
 
-  const rootDir = targetPaths.resolveRoot();
+  // The shared configuration belongs to the Backstage installation
+  const rootDir = targetPaths.installationRootDir;
   const rootPackageJson = path.join(rootDir, 'package.json');
   const declaredShared = new Set<string>();
   for (const variant of options.variants) {
@@ -591,9 +598,13 @@ async function runRepoCommandInternal(
       }),
       GitUtils.listChangedFiles(flags.since),
     ]);
+    // The changed files are listed by git, which runs in the workspace root
     const sharedPaths = new Set(
       sharedFiles.map(file =>
-        path.relative(rootDir, file).split(path.sep).join(path.posix.sep),
+        path
+          .relative(targetPaths.workspaceRootDir, file)
+          .split(path.sep)
+          .join(path.posix.sep),
       ),
     );
     if (changedFiles.some(file => sharedPaths.has(file))) {
@@ -673,7 +684,10 @@ async function runRepoCommandInternal(
   const watch = flags.watch
     ? createWatchSession({
         packages: packages.map(pkg => ({ pkg })),
-        sharedFiles: [...sharedFiles, targetPaths.resolveRoot('yarn.lock')],
+        sharedFiles: [
+          ...sharedFiles,
+          targetPaths.resolveWorkspaceRoot('yarn.lock'),
+        ],
         getScope: computeScope,
         target: options,
         settings,
